@@ -1,10 +1,7 @@
 package com.example.service.impl;
 
-import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.example.mapper.AIChatMessageMapper;
-import com.example.mapper.AIChatSessionMapper;
 import com.example.po.pojo.AIChatMessage;
-import com.example.po.pojo.AIChatSession;
 import com.example.common.utils.ChatMessageUtils;
 import com.example.repository.RedisChatMemoryStore;
 import com.example.service.AIChatMessageService;
@@ -14,12 +11,19 @@ import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.ScanOptions;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
+
+import static com.example.common.constants.RedisConstants.AI_CHAT_HISTORY_PREFIX;
+import static com.example.common.constants.RedisConstants.AI_CHAT_SESSION_ID_PREFIX;
 
 /**
  * AI 聊天消息服务实现类
@@ -33,9 +37,13 @@ import java.util.List;
 @RequiredArgsConstructor
 public class AIChatMessageServiceImpl implements AIChatMessageService {
 
+    /** SCAN 每批的提示条数，只是给 Redis 的 hint，不保证一次正好返回这么多 */
+    private static final int SCAN_BATCH_SIZE = 200;
+
     private final AIChatMessageMapper chatMessageMapper;
 
-    private final AIChatSessionMapper chatSessionMapper;
+    private final StringRedisTemplate redisTemplate;
+
     @Autowired
     private RedisChatMemoryStore redisChatMemory;
 
@@ -262,12 +270,13 @@ public class AIChatMessageServiceImpl implements AIChatMessageService {
      * 归档单个会话的消息
      *
      * @param sessionId 会话 ID
-     * @return 批量保存的条数
+     * @return 批量保存的影响行数
      */
     private int archiveSessionMessages(String sessionId) {
         try {
-            // 从 Redis 读取该会话的所有消息
-            List<ChatMessage> messages = redisChatMemory.getMessages(sessionId);
+            // 用 peekMessages 而不是 getMessages：后者未命中会触发冷存储回填，
+            // 归档就会读到刚抄回来的老数据，变成"把 DB 抄回 DB"。
+            List<ChatMessage> messages = redisChatMemory.peekMessages(sessionId);
 
             if (messages.isEmpty()) {
                 log.debug("会话没有新消息，sessionId: {}", sessionId);
@@ -299,28 +308,36 @@ public class AIChatMessageServiceImpl implements AIChatMessageService {
     }
 
     /**
-     * 获取活跃的会话 ID 列表
+     * 扫描 Redis 里所有会话上下文 key，返回会话 ID。
+     *
+     * <p>为什么不用 {@code KEYS chat:history:*}：KEYS 是 O(N) 全库遍历且会阻塞单线程，
+     * key 一多就会把 Redis 卡住。SCAN 是游标式增量遍历，每次只返回一小批，
+     * 遍历期间不阻塞其他命令（虽然也不保证不漏不重，但归档每轮都会重扫，重复不影响正确性）。
+     *
+     * <p>为什么 pattern 要带 {@code chat_}：同一个前缀下还有用户会话列表的 ZSet
+     * （{@code chat:history:chat:{userId}}），不加前缀会把它当 List 读。
      */
-    private List<String> getActiveSessionIds() {
-        // 查询最近 5 分钟内活跃的会话
-        try {
-            LocalDateTime fiveMinutesAgo = LocalDateTime.now().minusMinutes(5);
+    private List<String> scanChatHistorySessionIds() {
+        List<String> sessionIds = new ArrayList<>();
 
-            QueryWrapper<AIChatSession> queryWrapper = new QueryWrapper<>();
-            queryWrapper.eq("status", "active")
-                    .ge("last_active_time", fiveMinutesAgo)
-                    .orderByDesc("last_active_time");
+        ScanOptions options = ScanOptions.scanOptions()
+                .match(AI_CHAT_HISTORY_PREFIX + AI_CHAT_SESSION_ID_PREFIX + "*")
+                .count(SCAN_BATCH_SIZE)
+                .build();
 
-            List<AIChatSession> sessions = chatSessionMapper.selectList(queryWrapper);
-
-            //返回 sessionId 列表
-            return sessions.stream()
-                    .map(AIChatSession::getSessionId)
-                    .toList();
+        try (Cursor<String> cursor = redisTemplate.scan(options)) {
+            while (cursor.hasNext()) {
+                String key = cursor.next();
+                String sessionId = key.substring(AI_CHAT_HISTORY_PREFIX.length());
+                if (!sessionId.isEmpty()) {
+                    sessionIds.add(sessionId);
+                }
+            }
         } catch (Exception e) {
-            log.error("查询活跃会话失败",e);
-            return List.of();
+            log.error("扫描会话上下文 key 失败", e);
         }
+
+        return sessionIds;
     }
 
     /**

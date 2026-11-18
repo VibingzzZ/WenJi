@@ -20,6 +20,19 @@ public class RedisConstants {
 
     public static final String AI_CHAT_HISTORY_PREFIX = "chat:history:";//ai对话前缀
 
+    /**
+     * 会话 ID 前缀。
+     *
+     * <p>同一个 {@link #AI_CHAT_HISTORY_PREFIX} 下存了两类 key：
+     * <ul>
+     *   <li>{@code chat:history:chat_xxx} —— List，某个会话的上下文窗口</li>
+     *   <li>{@code chat:history:chat:{userId}} —— ZSet，用户维度的会话列表</li>
+     * </ul>
+     * 归档任务扫 key 时只能用 {@code chat:history:chat_*}，否则会把 ZSet 当成 List 读，
+     * 触发 WRONGTYPE。生成和扫描共用这个常量，避免两边规则漂移。
+     */
+    public static final String AI_CHAT_SESSION_ID_PREFIX = "chat_";
+
     //RedisChatHistory.java
     public static final long AI_CHAT_HISTORY_EXPIRE = 7 * 24 * 60 * 60;       //用户对话历史过期时间（单位：秒，7 天）
 

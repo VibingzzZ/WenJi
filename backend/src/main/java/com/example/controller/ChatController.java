@@ -24,6 +24,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 
+import static com.example.common.constants.RedisConstants.AI_CHAT_SESSION_ID_PREFIX;
 import static com.example.common.utils.UersUtils.getCurrentUserId;
 
 @RequiredArgsConstructor
@@ -51,7 +52,7 @@ public class ChatController {
         log.info("收到聊天请求，prompt: {}, chatId: {}, images: {}", prompt, chatId, images != null ? images.size() : 0);
 
         if (chatId == null || chatId.isEmpty()) {
-            chatId = "chat_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 8);
+            chatId = AI_CHAT_SESSION_ID_PREFIX + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 8);
             log.info("生成新会话 ID: {}", chatId);
         }
 
