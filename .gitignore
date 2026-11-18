@@ -22,6 +22,11 @@ backend/target/
 backend/.mvn/
 backend/mvnw
 backend/mvnw.cmd
+bench/locktest/target/
+bench/locktest/report_*/
+bench/locktest/reports/
+bench/locktest/*.jtl
+bench/locktest/jmeter.log
 
 # ================= Frontend (Vue/Node) =================
 frontend/node_modules/

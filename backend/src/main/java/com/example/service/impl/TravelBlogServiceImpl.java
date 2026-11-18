@@ -45,6 +45,7 @@ public class TravelBlogServiceImpl implements TravelBlogService {
             throw new BusinessException(400, "游记内容不能为空");
         }
 
+        // 通过MD5进行加密游记内容，与用户ID形成幂等键
         String contentHash = DigestUtils.md5DigestAsHex(content.getBytes(StandardCharsets.UTF_8));
 
         // 1. 幂等判断：同一用户 + 同一正文视为重复提交，直接当成功返回

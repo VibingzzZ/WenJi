@@ -113,6 +113,34 @@ public class RedisChatMemoryStore implements ChatMemoryStore {
         return messages;
     }
 
+    /**
+     * 只读 Redis 上下文窗口，<b>不做任何回填</b>。
+     *
+     * <p>归档任务必须用这个方法，不能用 {@link #getMessages(Object)}：后者未命中会去
+     * MySQL 回填并写回 Redis，归档就会读到刚抄回来的老数据，变成"把 DB 抄回 DB"。
+     *
+     * <p>这里还要吞掉异常：同一个 {@code chat:history:} 前缀下还有用户会话列表的 ZSet，
+     * 万一扫到，{@code opsForList} 会抛 WRONGTYPE，不能让一个 key 拖垮整轮归档。
+     *
+     * @param memoryId 会话 ID
+     * @return 窗口内消息；key 不存在、已过期或类型不符时返回空列表
+     */
+    public List<ChatMessage> peekMessages(Object memoryId) {
+        String key = AI_CHAT_HISTORY_PREFIX + memoryId;
+        try {
+            List<String> jsonList = redisTemplate.opsForList().range(key, 0, -1);
+            if (jsonList == null || jsonList.isEmpty()) {
+                return List.of();
+            }
+            return jsonList.stream()
+                    .map(ChatMessageDeserializer::messageFromJson)
+                    .toList();
+        } catch (Exception e) {
+            log.warn("读取会话上下文窗口失败，memoryId: {}", memoryId, e);
+            return List.of();
+        }
+    }
+
     @Override
     public void updateMessages(Object memoryId, List<ChatMessage> messages) {
         String key = AI_CHAT_HISTORY_PREFIX + memoryId;
@@ -135,14 +163,23 @@ public class RedisChatMemoryStore implements ChatMemoryStore {
         }
     }
 
+    /**
+     * 清空某个会话的记忆。
+     *
+     * <p>只由 {@code ChatMemory.clear()}（用户主动清空对话）触发。
+     * <b>归档任务不调用它</b>：归档只读不删，热数据靠 TTL 自然老化。
+     * 归档期间删除会引入两个问题——读全量与删全量之间用户新写入的消息被一刀切掉，
+     * 以及会话下一次请求必然未命中、必然回填一次。
+     */
     @Override
     public void deleteMessages(Object memoryId) {
         String key = AI_CHAT_HISTORY_PREFIX + memoryId;
         try {
             redisTemplate.delete(key);
-            log.debug("删除消息，memoryId: {}", memoryId);
+            log.debug("清除会话记忆，memoryId: {}", memoryId);
         } catch (Exception e) {
-            log.error("删除消息失败，memoryId: {}", memoryId, e);
+            log.error("清除会话记忆失败，memoryId: {}", memoryId, e);
         }
     }
+
 }

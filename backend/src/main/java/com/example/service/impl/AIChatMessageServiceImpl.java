@@ -221,31 +221,38 @@ public class AIChatMessageServiceImpl implements AIChatMessageService {
     }
 
     /**
-     * 定时任务：每 5 分钟归档一次活跃会话的消息
-     * 从 Redis 的 ChatMemory 中读取消息，批量保存到数据库
+     * 定时异步归档：把 Redis 里存在的会话上下文窗口批量补写进 MySQL。
+     *
+     * <p>定位是"异步补写"，不是冷热分层的主通道——用户消息在 Controller 里已经同步落库，
+     * 这里主要补 AI 回复（SSE 流式，流结束时才拿得到完整文本）。
+     *
+     * <p>驱动源是 Redis 的 key 本身，不是 {@code ai_chat_session.last_active_time}：
+     * 用户聊完最后一轮就不再请求，时间戳会冻在那一刻，按时间窗扫就会永远漏掉这一轮。
+     * 扫 key 则天然不会漏——key 还在就一定会被扫到。
+     *
+     * <p>归档只读不删，热数据靠 TTL 自然老化；见 {@link #archiveSessionMessages(String)}。
      */
     @Scheduled(cron = "0 */5 * * * ?")
     public void scheduledArchiveMessages() {
         log.info("开始执行定时任务：归档聊天消息");
 
         try {
-            // 1. 获取所有活跃的会话（从 ai_chat_session 表查询最近 5 分钟活跃的）
-            List<String> activeSessionIds = getActiveSessionIds();
-            log.info("发现 {} 个活跃会话", activeSessionIds.size());
+            // 1. 扫描 Redis 里实际存在的会话上下文 key
+            List<String> sessionIds = scanChatHistorySessionIds();
+            log.info("扫描到 {} 个会话上下文 key", sessionIds.size());
 
-            if (activeSessionIds.isEmpty()) {
-                log.info("没有活跃会话，跳过本次归档");
+            if (sessionIds.isEmpty()) {
+                log.info("没有待归档的会话，跳过本次归档");
                 return;
             }
 
-            // 2. 遍历每个会话，从 Redis 读取消息并归档
+            // 2. 遍历每个会话，读取窗口消息并归档；单个会话失败不影响其他会话
             int totalArchived = 0;
-            for (String sessionId : activeSessionIds) {
-                int archived = archiveSessionMessages(sessionId);
-                totalArchived += archived;
+            for (String sessionId : sessionIds) {
+                totalArchived += archiveSessionMessages(sessionId);
             }
 
-            log.info("定时归档任务执行完成，共归档 {} 条消息", totalArchived);
+            log.info("定时归档任务执行完成，共处理 {} 个会话、影响 {} 行", sessionIds.size(), totalArchived);
         } catch (Exception e) {
             log.error("定时归档任务执行失败", e);
         }
@@ -274,13 +281,15 @@ public class AIChatMessageServiceImpl implements AIChatMessageService {
 
             // 批量保存到数据库
             if (!chatMessages.isEmpty()) {
+                // 注意：返回的是 MyBatis 的 affected rows。连接串没开 useAffectedRows，
+                // Connector/J 默认走 FOUND_ROWS 语义，ON DUPLICATE KEY 命中的重复行同样计 1，
+                // 所以这个数只当日志参考，不能拿来判断"有没有真的新增"。
                 int saved = batchSaveMessages(chatMessages);
-                log.info("归档会话消息成功，sessionId: {}, 保存 {} 条", sessionId, saved);
-                // 确有新消息落库时才清理热数据；全部被幂等跳过时保留 Redis，避免每 5 分钟
-                // 「清了又回填」的空转
-                if (saved > 0) {
-                    redisChatMemory.deleteMessages(sessionId);
-                }
+                log.info("归档会话消息成功，sessionId: {}, 影响行数 {}", sessionId, saved);
+                // 只读不删：把归档和用户正在进行的对话隔离开。删了会导致
+                // ① 读全量与删全量之间新写入的消息被一刀切掉；
+                // ② 该会话下一次请求必然未命中、必然回填一次。
+                // Redis 里本来就只是 20 条的上下文窗口，靠 TTL 自然老化即可。
                 return saved;
             }
         } catch (Exception e) {
